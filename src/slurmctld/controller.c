@@ -2603,6 +2603,40 @@ static void _flush_rpcs(void)
 }
 
 /*
+ * Bound the integer clock rollover using existing controller clock reads.
+ * A stale read puts the rollover after "before"; a current read puts it
+ * before "after". Only pair samples within the same realtime second.
+ */
+static time_t _sample_schedule_now(struct timeval *last_stale,
+                                   const char *site)
+{
+	struct timeval before, after;
+	time_t now;
+
+	if (get_log_level() < LOG_LEVEL_DEBUG3)
+		return time(NULL);
+	gettimeofday(&before, NULL);
+	now = time(NULL);
+	gettimeofday(&after, NULL);
+	if ((before.tv_sec != after.tv_sec) ||
+	    (before.tv_usec > after.tv_usec)) {
+		last_stale->tv_sec = -1;
+	} else if (now == before.tv_sec - 1) {
+		*last_stale = before;
+	} else if ((now == before.tv_sec) && (last_stale->tv_sec == now) &&
+		   (last_stale->tv_usec <= after.tv_usec)) {
+		long lower = last_stale->tv_usec;
+		long upper = after.tv_usec;
+
+		debug3("vc_sched rollover second=%lld schedule_now_delay_us=%ld lower_us=%ld upper_us=%ld site=%s",
+		       (long long) now, lower + (upper - lower) / 2,
+		       lower, upper, site);
+		last_stale->tv_sec = -1;
+	}
+	return now;
+}
+
+/*
  * _slurmctld_background - process slurmctld background activities
  *	purge defunct job records, save state, schedule jobs, and
  *	ping other nodes
@@ -2628,6 +2662,7 @@ static void *_slurmctld_background(void *no_data)
 	static time_t last_ctld_bu_ping;
 	static time_t last_uid_update;
 	time_t now;
+	struct timeval last_stale = { .tv_sec = -1 };
 	int no_resp_msg_interval, ping_interval, purge_job_interval;
 	DEF_TIMERS;
 
@@ -2704,7 +2739,7 @@ static void *_slurmctld_background(void *no_data)
 			/* Listen to new incoming RPCs if not shutting down */
 			listeners_unquiesce();
 
-			ts.tv_sec = time(NULL) + 1;
+			ts.tv_sec = _sample_schedule_now(&last_stale, "wait") + 1;
 			wake_target = ts.tv_sec;
 			slurm_cond_timedwait(&slurmctld_config.shutdown_cond,
 					     &slurmctld_config.shutdown_lock,
@@ -2712,7 +2747,7 @@ static void *_slurmctld_background(void *no_data)
 		}
 		slurm_mutex_unlock(&slurmctld_config.shutdown_lock);
 
-		now = time(NULL);
+		now = _sample_schedule_now(&last_stale, "poll");
 		poll_now = now;
 		gettimeofday(&poll_wall, NULL);
 		START_TIMER;
