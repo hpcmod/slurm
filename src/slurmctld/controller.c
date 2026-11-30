@@ -2636,6 +2636,23 @@ static time_t _sample_schedule_now(struct timeval *last_stale,
 	return now;
 }
 
+/* Sample both clocks without changing the decision's saved integer time. */
+static void _log_sched_decision_clock(const char *action, time_t now,
+                                      time_t last_full_sched_time,
+                                      time_t last_sched_time)
+{
+	struct timeval wall;
+	time_t fresh_now = time(NULL);
+
+	gettimeofday(&wall, NULL);
+	debug3("vc_sched decision_clock action=%s wall=%lld.%06ld now=%lld fresh_now=%lld wall_minus_now_us=%lld last_full_sched_time=%lld last_sched_time=%lld",
+	       action, (long long) wall.tv_sec, (long) wall.tv_usec,
+	       (long long) now, (long long) fresh_now,
+	       ((long long) wall.tv_sec - (long long) now) * 1000000 +
+		       wall.tv_usec,
+	       (long long) last_full_sched_time, (long long) last_sched_time);
+}
+
 /*
  * _slurmctld_background - process slurmctld background activities
  *	purge defunct job records, save state, schedule jobs, and
@@ -3011,6 +3028,8 @@ static void *_slurmctld_background(void *no_data)
 			job_sched_cnt = 0;
 			slurm_mutex_unlock(&sched_cnt_mutex);
 			last_full_sched_time = now;
+			_log_sched_decision_clock("full", now, last_full_sched_time,
+						  last_sched_time);
 		} else {
 			slurm_mutex_lock(&sched_cnt_mutex);
 			pending_before = job_sched_cnt;
@@ -3019,6 +3038,9 @@ static void *_slurmctld_background(void *no_data)
 			     batch_sched_delay)) {
 				call_schedule = true;
 				job_sched_cnt = 0;
+				_log_sched_decision_clock("batch", now,
+							  last_full_sched_time,
+							  last_sched_time);
 			}
 			slurm_mutex_unlock(&sched_cnt_mutex);
 		}
