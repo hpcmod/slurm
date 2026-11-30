@@ -2687,9 +2687,15 @@ static void *_slurmctld_background(void *no_data)
 	last_ping_srun_time = now;
 	last_node_acct = now;
 	debug3("_slurmctld_background pid = %u", getpid());
+	debug3("vc_sched init now=%lld last_full=%lld last_dispatch=%lld interval=%d",
+	       (long long) now, (long long) last_full_sched_time,
+	       (long long) last_sched_time, sched_interval);
 
 	while (1) {
 		bool call_schedule = false, full_queue = false;
+		time_t wake_target = 0, poll_now, previous_full;
+		struct timeval poll_wall, decision_wall;
+		int pending_before;
 
 		slurm_mutex_lock(&slurmctld_config.shutdown_lock);
 		if (!slurmctld_config.shutdown_time) {
@@ -2699,6 +2705,7 @@ static void *_slurmctld_background(void *no_data)
 			listeners_unquiesce();
 
 			ts.tv_sec = time(NULL) + 1;
+			wake_target = ts.tv_sec;
 			slurm_cond_timedwait(&slurmctld_config.shutdown_cond,
 					     &slurmctld_config.shutdown_lock,
 					     &ts);
@@ -2706,6 +2713,8 @@ static void *_slurmctld_background(void *no_data)
 		slurm_mutex_unlock(&slurmctld_config.shutdown_lock);
 
 		now = time(NULL);
+		poll_now = now;
+		gettimeofday(&poll_wall, NULL);
 		START_TIMER;
 
 		broadcast_check_warnings();
@@ -2957,8 +2966,11 @@ static void *_slurmctld_background(void *no_data)
 			free_old_jobs();
 		}
 
+		previous_full = last_full_sched_time;
+		gettimeofday(&decision_wall, NULL);
 		if (difftime(now, last_full_sched_time) >= sched_interval) {
 			slurm_mutex_lock(&sched_cnt_mutex);
+			pending_before = job_sched_cnt;
 			call_schedule = true;
 			full_queue = true;
 			job_sched_cnt = 0;
@@ -2966,6 +2978,7 @@ static void *_slurmctld_background(void *no_data)
 			last_full_sched_time = now;
 		} else {
 			slurm_mutex_lock(&sched_cnt_mutex);
+			pending_before = job_sched_cnt;
 			if (job_sched_cnt &&
 			    (difftime(now, last_sched_time) >=
 			     batch_sched_delay)) {
@@ -2974,12 +2987,22 @@ static void *_slurmctld_background(void *no_data)
 			}
 			slurm_mutex_unlock(&sched_cnt_mutex);
 		}
+		debug3("vc_sched poll wake_target=%lld poll_now=%lld poll_wall=%lld.%06ld decision_now=%lld decision_wall=%lld.%06ld last_full=%lld last_dispatch=%lld interval=%d batch_delay=%d pending=%d action=%s",
+		       (long long) wake_target, (long long) poll_now,
+		       (long long) poll_wall.tv_sec, (long) poll_wall.tv_usec,
+		       (long long) now, (long long) decision_wall.tv_sec,
+		       (long) decision_wall.tv_usec, (long long) previous_full,
+		       (long long) last_sched_time, sched_interval,
+		       batch_sched_delay, pending_before,
+		       full_queue ? "full" : (call_schedule ? "batch" : "idle"));
 		if (call_schedule) {
 			lock_slurmctld(job_write_lock2);
 			now = time(NULL);
 			last_sched_time = now;
 			bb_g_load_state(false);	/* May alter job nice/prio */
 			unlock_slurmctld(job_write_lock2);
+			debug3("vc_sched dispatch full=%d last_dispatch=%lld",
+			       full_queue, (long long) last_sched_time);
 			schedule(full_queue);
 			set_job_elig_time();
 		}

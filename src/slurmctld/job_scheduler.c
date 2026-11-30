@@ -907,6 +907,8 @@ extern void schedule(bool full_queue)
 	sched_full_queue |= full_queue;
 	slurm_cond_broadcast(&sched_cond);
 	sched_requests++;
+	debug3("vc_sched request full=%d merged_full=%d requests=%d",
+	       full_queue, sched_full_queue, sched_requests);
 	slurm_mutex_unlock(&sched_mutex);
 }
 
@@ -951,6 +953,8 @@ static void *_sched_agent(void *args)
 		}
 
 		full_queue = sched_full_queue;
+		debug3("vc_sched pickup full=%d requests=%d elapsed_us=%ld min_us=%d",
+		       full_queue, sched_requests, delta_t, sched_min_interval);
 		sched_full_queue = false;
 		sched_requests = 0;
 		sched_running = true;
