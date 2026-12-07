@@ -5157,6 +5157,21 @@ This option applies only when the \fBbf_topopt_enable\fR is set.
 .IP
 
 .TP
+\fBbf_vc_profile\fR=\#
+Set to 1 to collect monotonic nanosecond backfill timings in the instrumented
+SlurmVC build. The default is 0. The backfill agent emits vc_bf (one pass),
+vc_bf_job (one candidate), and vc_bf_yield (one lock yield) at info level
+after releasing controller locks. Pass and candidate elapsed times include
+lock yields. Subtract yield_ns for active elapsed time. The now_ns and
+future_ns fields measure select/cons_tres placement phases. Launch and
+reservation insertion have separate timers. Windows count outer start-time
+tests, candidate_nodes sums the input bitmap sizes across select calls, and
+release_probes counts tests after simulated job releases. Join candidate job
+IDs to submission records for the requested resources. All IDs and monotonic
+timestamps are local to a controller run.
+.IP
+
+.TP
 \fBbf_window\fR=\#
 The number of minutes into the future to look when considering jobs to schedule.
 Higher values result in more overhead and less responsiveness.

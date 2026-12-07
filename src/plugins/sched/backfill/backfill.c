@@ -163,6 +163,93 @@ typedef struct {
 	part_record_t *part_ptr;
 } deadlock_part_struct_t;
 
+/* Accumulate in memory while the controller locks are held. */
+typedef struct {
+	uint32_t id, array_task, windows;
+	uint32_t min_nodes, min_cpus, time_limit;
+	char *partition;
+	uint64_t start_ns, elapsed_ns, launch_ns, reserve_ns, yield_ns;
+	bf_select_profile_t select;
+	const char *outcome;
+} vc_bf_job_t;
+
+typedef struct {
+	uint64_t unlock_ns, relock_ns;
+	uint32_t ordinal;
+} vc_bf_yield_t;
+
+typedef struct {
+	uint64_t id, start_ns, setup_ns, elapsed_ns, yield_ns;
+	uint32_t queued;
+	const char *exit;
+	list_t *jobs, *yields;
+	vc_bf_job_t *current;
+} vc_bf_pass_t;
+
+static bool vc_profile_enabled;
+
+static void _vc_finish_job(vc_bf_pass_t *pass)
+{
+	if (pass && pass->current) {
+		pass->current->elapsed_ns = bf_profile_clock_ns() -
+			pass->current->start_ns;
+		pass->current = NULL;
+	}
+}
+
+static vc_bf_job_t *_vc_begin_job(vc_bf_pass_t *pass, job_record_t *job,
+				  part_record_t *part)
+{
+	vc_bf_job_t *row = xmalloc(sizeof(*row));
+
+	_vc_finish_job(pass);
+	row->id = job->job_id;
+	row->array_task = job->array_task_id;
+	row->partition = xstrdup(part ? part->name : "-");
+	row->time_limit = job->time_limit;
+	if (job->details) {
+		row->min_nodes = job->details->min_nodes;
+		row->min_cpus = job->details->min_cpus;
+	}
+	row->outcome = "skipped";
+	list_append(pass->jobs, row);
+	pass->current = row;
+	row->start_ns = bf_profile_clock_ns();
+	return row;
+}
+
+static void _vc_emit(vc_bf_pass_t *pass)
+{
+	vc_bf_job_t *job;
+	vc_bf_yield_t *yield;
+	uint32_t ordinal = 0;
+
+	if (!pass->jobs)
+		return;
+	info("vc_bf pass=%"PRIu64" queued=%u examined=%d exit=\"%s\" start_ns=%"PRIu64" elapsed_ns=%"PRIu64" setup_ns=%"PRIu64" yield_ns=%"PRIu64,
+	     pass->id, pass->queued, list_count(pass->jobs), pass->exit,
+	     pass->start_ns, pass->elapsed_ns, pass->setup_ns, pass->yield_ns);
+	while ((job = list_pop(pass->jobs))) {
+		info("vc_bf_job pass=%"PRIu64" ordinal=%u job=%u task=%u part=%s min_nodes=%u min_cpus=%u wall_min=%u outcome=%s elapsed_ns=%"PRIu64" now_ns=%"PRIu64" future_ns=%"PRIu64" launch_ns=%"PRIu64" reserve_ns=%"PRIu64" yield_ns=%"PRIu64" windows=%u selects=%u candidate_nodes=%"PRIu64" release_probes=%u",
+		     pass->id, ++ordinal, job->id, job->array_task,
+		     job->partition, job->min_nodes, job->min_cpus, job->time_limit,
+		     job->outcome, job->elapsed_ns,
+		     job->select.now_ns, job->select.future_ns, job->launch_ns,
+		     job->reserve_ns, job->yield_ns, job->windows,
+		     job->select.select_calls, job->select.candidate_nodes,
+		     job->select.release_probes);
+		xfree(job->partition);
+		xfree(job);
+	}
+	while ((yield = list_pop(pass->yields))) {
+		info("vc_bf_yield pass=%"PRIu64" ordinal=%u unlock_ns=%"PRIu64" relock_ns=%"PRIu64,
+		     pass->id, yield->ordinal, yield->unlock_ns, yield->relock_ns);
+		xfree(yield);
+	}
+	FREE_NULL_LIST(pass->jobs);
+	FREE_NULL_LIST(pass->yields);
+}
+
 /* Diagnostic  statistics */
 extern diag_stats_t slurmctld_diag_stats;
 uint32_t bf_sleep_usec = 0;
@@ -287,7 +374,7 @@ static void _add_reservation(time_t start_time, time_t end_reserve,
 			     node_space_map_t *node_space, int *node_space_recs,
 			     time_t orig_start_time);
 static void _adjust_hetjob_prio(uint32_t *prio, uint32_t val);
-static void _attempt_backfill(void);
+static void _attempt_backfill(vc_bf_pass_t *profile);
 static int  _clear_job_estimates(void *x, void *arg);
 static int  _clear_qos_blocked_times(void *x, void *arg);
 static void _do_diag_stats(struct timeval *tv1, struct timeval *tv2,
@@ -321,7 +408,7 @@ static void _het_job_start_test(node_space_map_t *node_space,
 				list_t *nodes_used_list);
 static void _reset_job_time_limit(job_record_t *job_ptr, time_t now,
 				  node_space_map_t *node_space);
-static void _set_bf_exit(bf_exit_t code);
+static void _set_bf_exit(vc_bf_pass_t *profile, bf_exit_t code);
 static int  _set_hetjob_details(void *x, void *arg);
 static int _start_job(job_record_t *job_ptr, bitstr_t *avail_bitmap,
 		      bitstr_t **preempt_select_ptr);
@@ -332,7 +419,7 @@ static int  _try_sched(job_record_t *job_ptr, bitstr_t **avail_bitmap,
 		       uint32_t min_nodes, uint32_t max_nodes,
 		       uint32_t req_nodes, resv_exc_t *resv_exc_ptr,
 		       will_run_data_t *will_run);
-static bool _yield_locks(int64_t usec, job_record_t *job_ptr, bool *job_updated,
+static bool _yield_locks(vc_bf_pass_t *profile, int64_t usec, job_record_t *job_ptr, bool *job_updated,
 			 bf_exit_t *bf_exit_code);
 static void _bf_map_key_id(void *item, const void **key, uint32_t *key_len);
 static void _bf_map_free(void *item);
@@ -828,6 +915,9 @@ static void _load_config(void)
 	char *sched_params = slurm_conf.sched_params, *tmp_ptr;
 	long tmp_val = 0;
 
+	tmp_ptr = xstrcasestr(sched_params, "bf_vc_profile=");
+	vc_profile_enabled = tmp_ptr && (atoi(tmp_ptr + strlen("bf_vc_profile=")) == 1);
+
 	if ((tmp_ptr = xstrcasestr(sched_params, "bf_interval="))) {
 		backfill_interval = atoi(tmp_ptr + 12);
 		if (((backfill_interval != -1) && (backfill_interval < 1)) ||
@@ -1220,12 +1310,30 @@ static void _init_planned_bitmap(void)
 	unlock_slurmctld(read_node_lock);
 }
 
+static void _run_attempt(vc_bf_pass_t *profile)
+{
+	if (!vc_profile_enabled) {
+		_attempt_backfill(NULL);
+		return;
+	}
+
+	profile->jobs = list_create(NULL);
+	profile->yields = list_create(NULL);
+	profile->exit = "no_work";
+	profile->id = profile->start_ns = bf_profile_clock_ns();
+	_attempt_backfill(profile);
+	profile->elapsed_ns = bf_profile_clock_ns() - profile->start_ns;
+}
+
 extern void __attempt_backfill(void)
 {
+	vc_bf_pass_t profile = { 0 };
+
 	_load_config();
 	het_job_list = list_create(_het_job_map_del);
 	_init_planned_bitmap();
-	_attempt_backfill();
+	_run_attempt(&profile);
+	_vc_emit(&profile);
 	FREE_NULL_LIST(het_job_list);
 	FREE_NULL_BITMAP(planned_bitmap);
 	FREE_NULL_BITMAP(planned_resv_bitmap);
@@ -1255,6 +1363,8 @@ extern void *backfill_agent(void *args)
 	_init_planned_bitmap();
 	het_job_list = list_create(_het_job_map_del);
 	while (!stop_backfill) {
+		vc_bf_pass_t profile = { 0 };
+
 		if (short_sleep)
 			_my_sleep(USEC_IN_SEC);
 		else if (backfill_interval == -1)
@@ -1312,10 +1422,11 @@ extern void *backfill_agent(void *args)
 		validate_all_reservations(true, false);
 		if ((backfill_cnt++ % 2) == 0)
 			_het_job_start_clear();
-		_attempt_backfill();
+		_run_attempt(&profile);
 		last_backfill_time = time(NULL);
 		(void) bb_g_job_try_stage_in();
 		unlock_slurmctld(all_locks);
+		_vc_emit(&profile);
 
 		slurm_mutex_lock(&check_bf_running_lock);
 		slurmctld_diag_stats.bf_active = 0;
@@ -1395,7 +1506,7 @@ static bool _planned_node_became_unavail(void)
  *		      when this function returns true. Set to
  *		      BF_EXIT_STATE_CHANGED when no more specific reason applies.
  */
-static bool _yield_locks(int64_t usec, job_record_t *job_ptr, bool *job_updated,
+static bool _yield_locks(vc_bf_pass_t *profile, int64_t usec, job_record_t *job_ptr, bool *job_updated,
 			 bf_exit_t *bf_exit_code)
 {
 	slurmctld_lock_t all_locks = {
@@ -1408,6 +1519,7 @@ static bool _yield_locks(int64_t usec, job_record_t *job_ptr, bool *job_updated,
 	};
 	time_t job_update, node_update, part_update, config_update, resv_update;
 	bool load_config = false;
+	vc_bf_yield_t *yield = NULL;
 
 	job_update  = last_job_update;
 	node_update = last_node_update;
@@ -1419,6 +1531,12 @@ static bool _yield_locks(int64_t usec, job_record_t *job_ptr, bool *job_updated,
 
 	if (job_updated)
 		job_ptr->bit_flags |= BF_CURRENT_JOB_NOT_UPDATED;
+	if (profile) {
+		yield = xmalloc(sizeof(*yield));
+		yield->ordinal = list_count(profile->jobs);
+		list_append(profile->yields, yield);
+		yield->unlock_ns = bf_profile_clock_ns();
+	}
 	unlock_slurmctld(all_locks);
 	while (!stop_backfill) {
 		bf_sleep_usec += _my_sleep(usec);
@@ -1433,6 +1551,15 @@ static bool _yield_locks(int64_t usec, job_record_t *job_ptr, bool *job_updated,
 		slurm_mutex_unlock(&slurmctld_config.thread_count_lock);
 	}
 	lock_slurmctld(all_locks);
+	if (yield) {
+		uint64_t elapsed;
+
+		yield->relock_ns = bf_profile_clock_ns();
+		elapsed = yield->relock_ns - yield->unlock_ns;
+		profile->yield_ns += elapsed;
+		if (profile->current)
+			profile->current->yield_ns += elapsed;
+	}
 
 	if (job_updated) {
 		/* _update_job() removes BF_CURRENT_JOB_NOT_UPDATED */
@@ -2386,8 +2513,10 @@ static void _set_backfill_timelimits(uint32_t deadline_time_limit,
 	continue;	/* not runnable in this partition */		\
 }
 
-static void _attempt_backfill(void)
+static void _attempt_backfill(vc_bf_pass_t *profile)
 {
+	vc_bf_job_t *row = NULL;
+	uint64_t mark = 0;
 	DEF_TIMERS;
 	list_t *job_queue = NULL;
 	job_queue_rec_t *job_queue_rec = NULL;
@@ -2465,7 +2594,11 @@ static void _attempt_backfill(void)
 
 	job_queue = build_job_queue(true, true);
 	job_test_count = list_count(job_queue);
+	if (profile)
+		profile->queued = job_test_count;
 	if (job_test_count == 0) {
+		if (profile)
+			profile->exit = "empty_queue";
 		if (slurm_conf.debug_flags & DEBUG_FLAG_BACKFILL)
 			info("no jobs to backfill");
 		else
@@ -2563,7 +2696,11 @@ static void _attempt_backfill(void)
 	if (bf_topopt_enable)
 		init_oracle();
 
+	if (profile)
+		profile->setup_ns = bf_profile_clock_ns() - profile->start_ns;
+
 	while (1) {
+		bool repeat_task = false;
 		uint32_t bf_job_priority, prio_reserve;
 		bool get_boot_time = false;
 		bool licenses_unavail;
@@ -2597,12 +2734,13 @@ static void _attempt_backfill(void)
 			if (job_ptr->array_recs && array_start_time)
 				job_ptr->start_time = array_start_time;
 		}
+		_vc_finish_job(profile);
 		array_start_time = 0;
 		xfree(job_queue_rec);
 		job_queue_rec = list_pop(job_queue);
 		if (!job_queue_rec) {
 			log_flag(BACKFILL, "reached end of job queue");
-			_set_bf_exit(BF_EXIT_END);
+			_set_bf_exit(profile, BF_EXIT_END);
 			break;
 		}
 
@@ -2610,17 +2748,21 @@ static void _attempt_backfill(void)
 		    max_backfill_job_cnt) {
 			log_flag(BACKFILL, "bf_max_job_test: limit of %d reached",
 				 max_backfill_job_cnt);
-			_set_bf_exit(BF_EXIT_MAX_JOB_TEST);
+			_set_bf_exit(profile, BF_EXIT_MAX_JOB_TEST);
 			break;
 		}
 
 		if (window_end < now) {
 			log_flag(BACKFILL, "Now after current backfill window");
-			_set_bf_exit(BF_EXIT_TIMEOUT);
+			_set_bf_exit(profile, BF_EXIT_TIMEOUT);
 			break;
 		}
 		job_ptr          = job_queue_rec->job_ptr;
 		part_ptr         = job_queue_rec->part_ptr;
+		if (profile) {
+			row = _vc_begin_job(profile, job_ptr, part_ptr);
+			will_run_data.profile = &row->select;
+		}
 		bf_job_priority  = job_queue_rec->priority;
 		qos_ptr = job_queue_rec->qos_ptr;
 		use_prefer = job_queue_rec->use_prefer;
@@ -2639,7 +2781,7 @@ static void _attempt_backfill(void)
 
 		if (slurmctld_config.shutdown_time ||
 		    (difftime(time(NULL),orig_sched_start) >= bf_max_time)){
-			_set_bf_exit(BF_EXIT_TIMEOUT);
+			_set_bf_exit(profile, BF_EXIT_TIMEOUT);
 			break;
 		}
 
@@ -2660,16 +2802,16 @@ static void _attempt_backfill(void)
 			/* Sync planned nodes before yielding locks */
 			nodes_planned = true;
 			_handle_planned(nodes_planned);
-			if (_yield_locks(yield_sleep, NULL, NULL,
+			if (_yield_locks(profile, yield_sleep, NULL, NULL,
 					 &bf_exit_code)) {
 				log_flag(BACKFILL, "%s, breaking out after testing %u(%d) jobs",
 					 bf_exit2string(bf_exit_code),
 					 slurmctld_diag_stats.bf_last_depth,
 					 job_test_count);
 				state_changed_break = true;
-				_set_bf_exit(BF_EXIT_STATE_CHANGED);
+				_set_bf_exit(profile, BF_EXIT_STATE_CHANGED);
 				if (bf_exit_code != BF_EXIT_STATE_CHANGED)
-					_set_bf_exit(bf_exit_code);
+					_set_bf_exit(profile, bf_exit_code);
 				break;
 			}
 			/* Reset backfill scheduling timers, resume testing */
@@ -2863,6 +3005,11 @@ static void _attempt_backfill(void)
 		orig_time_limit = job_ptr->time_limit;
 
 next_task:
+		if (profile && repeat_task) {
+			row = _vc_begin_job(profile, job_ptr, part_ptr);
+			will_run_data.profile = &row->select;
+		}
+		repeat_task = true;
 		/*
 		 * Restore time_limit for array tasks, just in case it has been
 		 * overridden. This is no-op for the rest of cases.
@@ -3011,10 +3158,14 @@ TRY_LATER:
 		    (difftime(time(NULL), orig_sched_start) >=
 		     bf_max_time)) {
 			_set_job_time_limit(job_ptr, orig_time_limit);
-			_set_bf_exit(BF_EXIT_TIMEOUT);
+			_set_bf_exit(profile, BF_EXIT_TIMEOUT);
 			break;
 		}
 		test_time_count++;
+		if (row) {
+			row->windows++;
+			row->outcome = "no_placement";
+		}
 
 		many_rpcs = false;
 		slurm_mutex_lock(&slurmctld_config.thread_count_lock);
@@ -3037,16 +3188,16 @@ TRY_LATER:
 			/* Sync planned nodes before yielding locks */
 			nodes_planned = true;
 			_handle_planned(nodes_planned);
-			if (_yield_locks(yield_sleep, job_ptr, &job_updated,
+			if (_yield_locks(profile, yield_sleep, job_ptr, &job_updated,
 					 &bf_exit_code)) {
 				log_flag(BACKFILL, "%s, breaking out after testing %u(%d) jobs",
 					 bf_exit2string(bf_exit_code),
 					 slurmctld_diag_stats.bf_last_depth,
 					 job_test_count);
 				state_changed_break = true;
-				_set_bf_exit(BF_EXIT_STATE_CHANGED);
+				_set_bf_exit(profile, BF_EXIT_STATE_CHANGED);
 				if (bf_exit_code != BF_EXIT_STATE_CHANGED)
-					_set_bf_exit(bf_exit_code);
+					_set_bf_exit(profile, bf_exit_code);
 				break;
 			}
 
@@ -3598,7 +3749,13 @@ later_start_set:
 				goto skip_start;
 			}
 
+			if (row)
+				mark = bf_profile_clock_ns();
 			rc = _start_job(job_ptr, resv_bitmap, &preempt_select);
+			if (row) {
+				row->launch_ns += bf_profile_clock_ns() - mark;
+				row->outcome = rc ? "launch_failed" : "started";
+			}
 
 			/* If the job is only waiting on preempted jobs */
 			if ((rc == ESLURM_NODES_BUSY) && preempt_select)
@@ -3749,13 +3906,13 @@ skip_start:
 				    (job_start_cnt >= max_backfill_jobs_start)){
 					log_flag(BACKFILL, "bf_max_job_start limit of %d reached",
 						 max_backfill_jobs_start);
-					_set_bf_exit(BF_EXIT_MAX_JOB_START);
+					_set_bf_exit(profile, BF_EXIT_MAX_JOB_START);
 					break;
 				}
 				if (job_test_cnt >= max_backfill_job_cnt) {
 					log_flag(BACKFILL, "bf_max_job_test: limit of %d reached",
 						 max_backfill_job_cnt);
-					_set_bf_exit(BF_EXIT_MAX_JOB_TEST);
+					_set_bf_exit(profile, BF_EXIT_MAX_JOB_TEST);
 					break;
 				}
 
@@ -3972,12 +4129,18 @@ skip_start:
 						(bf_node_space_size / 2));
 				}
 				_set_job_time_limit(job_ptr, orig_time_limit);
-				_set_bf_exit(BF_EXIT_TABLE_LIMIT);
+				_set_bf_exit(profile, BF_EXIT_TABLE_LIMIT);
 				break;
 			}
+			if (row)
+				mark = bf_profile_clock_ns();
 			_add_reservation(start_time, end_reserve, avail_bitmap,
 					 job_ptr, node_space, &node_space_recs,
 					 orig_start_time);
+			if (row) {
+				row->reserve_ns += bf_profile_clock_ns() - mark;
+				row->outcome = "reserved";
+			}
 		}
 		if (slurm_conf.debug_flags & DEBUG_FLAG_BACKFILL_MAP)
 			_dump_node_space_table(node_space);
@@ -4016,6 +4179,7 @@ skip_start:
 		}
 	}
 
+	_vc_finish_job(profile);
 	if (!nodes_planned)
 		_handle_planned(true);
 
@@ -5307,9 +5471,11 @@ static bool _het_job_deadlock_test(job_record_t *job_ptr)
 	return check_args.have_deadlock;
 }
 
-static void _set_bf_exit(bf_exit_t code)
+static void _set_bf_exit(vc_bf_pass_t *profile, bf_exit_t code)
 {
 	xassert(code < BF_EXIT_COUNT);
 
+	if (profile)
+		profile->exit = bf_exit2string(code);
 	slurmctld_diag_stats.bf_exit[code]++;
 }

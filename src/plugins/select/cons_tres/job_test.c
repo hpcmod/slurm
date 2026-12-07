@@ -3143,6 +3143,8 @@ static int _future_run_test(job_record_t *job_ptr, bitstr_t *node_bitmap,
 		if (!last_job_ptr)	/* Should never happen */
 			break;
 
+		if (will_run_ptr && will_run_ptr->profile)
+			will_run_ptr->profile->release_probes++;
 		rc = _job_test(job_ptr, node_bitmap, min_nodes,
 			       max_nodes, req_nodes,
 			       SELECT_MODE_WILL_RUN, tmp_cr_type,
@@ -3254,6 +3256,14 @@ static int _will_run_test(job_record_t *job_ptr, bitstr_t *node_bitmap,
 	bitstr_t *orig_map;
 	list_t *license_list = NULL;
 
+	bf_select_profile_t *profile = will_run_ptr ? will_run_ptr->profile : NULL;
+	uint64_t mark = 0;
+
+	if (profile) {
+		profile->select_calls++;
+		profile->candidate_nodes += bit_set_count(node_bitmap);
+		mark = bf_profile_clock_ns();
+	}
 	orig_map = bit_copy(node_bitmap);
 
 	if (will_run_ptr && will_run_ptr->start > now)
@@ -3268,6 +3278,8 @@ static int _will_run_test(job_record_t *job_ptr, bitstr_t *node_bitmap,
 		       select_part_record, select_node_usage, license_list,
 		       resv_exc_ptr, false, false, false, NULL);
 	FREE_NULL_LIST(license_list);
+	if (profile)
+		profile->now_ns += bf_profile_clock_ns() - mark;
 	if (rc == SLURM_SUCCESS) {
 		job_ptr->start_time = now;
 		FREE_NULL_BITMAP(orig_map);
@@ -3294,12 +3306,16 @@ test_future:
 	    (((job_ptr->bit_flags & TEST_NOW_ONLY) == 0) ||
 	     list_count(preemptee_candidates))) {
 		cr_allow_preemption = (preemptee_candidates != NULL);
+		if (profile)
+			mark = bf_profile_clock_ns();
 		rc = _future_run_test(job_ptr, node_bitmap,
 				      min_nodes, max_nodes,
 				      req_nodes, job_node_req,
 				      resv_exc_ptr,
 				      will_run_ptr,
 				      orig_map);
+		if (profile)
+			profile->future_ns += bf_profile_clock_ns() - mark;
 	}
 
 	if ((rc == SLURM_SUCCESS) && preemptee_job_list &&

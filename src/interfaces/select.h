@@ -64,9 +64,25 @@ typedef struct avail_res {	/* Per-node resource availability */
 	uint16_t hres_leaf_idx;
 } avail_res_t;
 
+/* Optional caller-owned counters spanning all select calls for one candidate. */
+typedef struct {
+	uint64_t now_ns, future_ns;
+	uint32_t select_calls, release_probes;
+	uint64_t candidate_nodes;
+} bf_select_profile_t;
+
+static inline uint64_t bf_profile_clock_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 typedef struct will_run_data {
 	time_t start;
 	time_t end;
+	bf_select_profile_t *profile;
 } will_run_data_t;
 
 extern bool running_cons_tres(void);
