@@ -1530,6 +1530,8 @@ static void *_decay_thread(void *no_data)
 	_init_grp_used_tres_run_secs(g_last_ran);
 
 	while (!plugin_shutdown) {
+		debug3("vc_priority update_start start_time=%ld",
+		       (long) start_time);
 		now = start_time;
 
 		slurm_mutex_lock(&decay_lock);
